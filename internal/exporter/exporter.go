@@ -30,7 +30,16 @@ import (
 	"k8s.io/node-problem-detector/pkg/systemlogmonitor/logwatchers/types"
 )
 
-const defaultPattern = `^oom-kill.+,task_memcg=\/kubepods(?:\.slice)?\/.+\/(?:kubepods-burstable-)?pod(\w+[-_]\w+[-_]\w+[-_]\w+[-_]\w+)(?:\.slice)?\/(?:cri-containerd-)?([a-f0-9]+)`
+// defaultPattern extracts pod UID and container ID from the task_memcg of an oom-kill line, for
+// both cgroup drivers and all QoS classes:
+//
+//	cgroupfs: /kubepods/pod<uid>/<cid>, /kubepods/{burstable,besteffort}/pod<uid>/<cid>
+//	systemd:  /kubepods.slice/kubepods-pod<uid>.slice/cri-containerd-<cid>.scope (Guaranteed),
+//	          /kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/cri-containerd-<cid>.scope
+const defaultPattern = `^oom-kill:.+,task_memcg=/kubepods(?:\.slice)?/(?:(?:kubepods-)?(?:burstable|besteffort)(?:\.slice)?/)?(?:kubepods-(?:burstable-|besteffort-)?)?pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})(?:\.slice)?/(?:cri-containerd-)?([a-f0-9]{64})`
+
+// oomKillPrefix marks the kernel line that carries the cgroup of an OOM-killed task.
+const oomKillPrefix = "oom-kill:"
 
 var prometheusContainerLabels = map[string]string{
 	"io.kubernetes.container.name": "container_name",
@@ -50,8 +59,11 @@ type Exporter struct {
 	config               Config
 	containerdClient     *containerd.Client
 	kubernetesCounterVec *prometheus.CounterVec
+	unmatchedCounter     prometheus.Counter
 	kmesgRE              *regexp.Regexp
 	logger               *slog.Logger
+	// lookupLabels returns the containerd labels of a container; replaceable in tests.
+	lookupLabels func(containerID string) (map[string]string, error)
 }
 
 func compilePattern(pattern string) (*regexp.Regexp, error) {
@@ -82,15 +94,23 @@ func New(cfg Config, logger *slog.Logger) (*Exporter, error) {
 		Help: "Extract metrics for OOMKilled pods from kernel log",
 	}, labels)
 
-	prometheus.MustRegister(kubernetesCounterVec)
+	unmatchedCounter := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "klog_oomkill_unmatched_total",
+		Help: "Kernel oom-kill lines whose cgroup did not match the pattern (OOM kills not attributed to a pod)",
+	})
 
-	return &Exporter{
+	prometheus.MustRegister(kubernetesCounterVec, unmatchedCounter)
+
+	e := &Exporter{
 		config:               cfg,
 		containerdClient:     containerdClient,
 		kubernetesCounterVec: kubernetesCounterVec,
+		unmatchedCounter:     unmatchedCounter,
 		kmesgRE:              kmesgRE,
 		logger:               logger,
-	}, nil
+	}
+	e.lookupLabels = e.getContainerLabels
+	return e, nil
 }
 
 func (e *Exporter) Run(ctx context.Context) error {
@@ -140,16 +160,22 @@ func (e *Exporter) startMetricsServer() {
 func (e *Exporter) processLogMessage(message string) {
 	podUID, containerID := e.getContainerIDFromLog(message)
 	if containerID == "" {
+		// Only oom-kill lines matter; an unmatched one is an OOM kill we cannot attribute.
+		if strings.HasPrefix(message, oomKillPrefix) {
+			e.unmatchedCounter.Inc()
+			e.logger.Warn("OOM kill line did not match the pattern", "message", message)
+		}
 		return
 	}
 
-	labels, err := e.getContainerLabels(containerID)
+	labels, err := e.lookupLabels(containerID)
 	if err != nil || labels == nil {
-		e.logger.Warn("Could not get labels for container",
+		// The container may already be gone. Still count the kill, attributed by pod UID only.
+		e.logger.Warn("Could not get labels for container, counting by pod UID only",
 			"container_id", containerID,
 			"pod_uid", podUID,
 			"error", err)
-		return
+		labels = map[string]string{"io.kubernetes.pod.uid": strings.ReplaceAll(podUID, "_", "-")}
 	}
 
 	e.incrementPrometheusCounter(labels)
